@@ -1,0 +1,99 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.compiler }} ${{ matrix.cpu }} ${{ matrix.mode }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [freepascal]
+        cpu: [i386, x86_64]
+        # delphi: string de 8 bits, como Delphi 7. delphiunicode: de 16, como desde Delphi 2009
+        mode: [delphi, delphiunicode]
+        include:
+          # objfpc es el modo de los proyectos de Lazarus
+          - { compiler: lazarus, cpu: x86_64, mode: objfpc }
+    defaults:
+      run:
+        shell: bash
+    env:
+      FACTUREAR_TEST_TLS_TRUSTED_URL: https://localhost:8767
+      FACTUREAR_TEST_TLS_UNTRUSTED_URL: https://localhost:8768
+    steps:
+      - uses: actions/checkout@v5
+      - name: Use the regional settings of Argentina
+        shell: pwsh
+        run: Set-Culture es-AR
+      - name: Start the mock API and the raw servers
+        run: |
+          mkdir -p build
+          for name in trusted untrusted; do
+            MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+              -keyout build/$name.key -out build/$name.crt 2> /dev/null
+          done
+          MSYS_NO_PATHCONV=1 certutil -addstore Root build/trusted.crt
+          python test/mock_server.py > /dev/null 2>&1 &
+          python test/raw_server.py 8766 > /dev/null 2>&1 &
+          python test/raw_server.py 8767 build/trusted.crt build/trusted.key > /dev/null 2>&1 &
+          python test/raw_server.py 8768 build/untrusted.crt build/untrusted.key > /dev/null 2>&1 &
+          curl --retry 20 --retry-connrefused --retry-delay 1 -sf http://127.0.0.1:8765/__health
+          for port in 8766 8767 8768; do
+            curl --retry 20 --retry-connrefused --retry-delay 1 -sk -o /dev/null $([ $port = 8766 ] && echo http || echo https)://localhost:$port/count
+          done
+      - name: Install Lazarus
+        if: matrix.compiler == 'lazarus'
+        run: choco install lazarus --version 4.0.0 -y --no-progress
+      - name: Install Free Pascal
+        if: matrix.compiler == 'freepascal'
+        run: |
+          curl --retry 5 --retry-all-errors -sSfL -o build/fpc.exe "https://sourceforge.net/projects/freepascal/files/Win32/3.2.4/fpc-3.2.4.win32.and.win64.exe/download"
+          echo "9942a8e709704e0f0ab78818d13fe6d6191b49c2244fecab1666556dedf00332  build/fpc.exe" | sha256sum -c
+          MSYS_NO_PATHCONV=1 build/fpc.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '/DIR=C:\fpc'
+          ls /c/fpc/bin/i386-win32/ppc*
+      - name: Compile
+        run: |
+          case "${{ matrix.compiler }} ${{ matrix.cpu }}" in
+            lazarus*)
+              fpc=$(ls /c/lazarus/fpc/*/bin/x86_64-win64/fpc.exe)
+              # LazUTF8 pasa los strings a UTF-8, como en cualquier programa con formularios
+              options="-FaLazUTF8 -FuC:/lazarus/components/lazutils/lib/x86_64-win64" ;;
+            *i386) fpc=/c/fpc/bin/i386-win32/fpc.exe ;;
+            *) fpc="/c/fpc/bin/i386-win32/fpc.exe -Px86_64 -Twin64" ;;
+          esac
+          build=$(cygpath -m "$PWD/build")
+          compile() {
+            echo "== $1"
+            (cd "$(dirname "$1")" && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' $fpc -M${{ matrix.mode }} -B -gh -gl -O2 -vew -FE$build -FU$build "${@:2}" "$(basename "$1")")
+          }
+          for example in Emitir FacturaB Webhook; do compile examples/$example.dpr; done
+          # Los ejemplos leen la clave y van a la API real: estas copias van al mock
+          mkdir -p build/examples
+          for example in Emitir FacturaB; do
+            sed "s|NewFacturear;|NewFacturear('test_sk_mock', 'http://127.0.0.1:8765');|; s|\.\.|..\\\\..|" examples/$example.dpr > build/examples/Mock$example.dpr
+            grep -q test_sk_mock build/examples/Mock$example.dpr
+            compile build/examples/Mock$example.dpr
+          done
+          compile test/FacturearTests.dpr $options
+      - name: Test
+        run: |
+          # Los strings y punteros de la unidad son los de esta configuracion
+          bits="string de $([ ${{ matrix.mode }} = delphiunicode ] && echo 16 || echo 8) bits, punteros de $([ ${{ matrix.cpu }} = i386 ] && echo 32 || echo 64) bits"
+          check() { "$@" 2>&1 | tee build/output.txt; [ ${PIPESTATUS[0]} = 0 ]; grep -q '^0 unfreed memory blocks' build/output.txt; }
+          check build/FacturearTests.exe
+          grep "^$bits" build/output.txt
+          if [ ${{ matrix.mode }} != delphiunicode ]; then check build/FacturearTests.exe utf8; fi
+          check build/MockEmitir.exe
+          check build/MockFacturaB.exe
+          export FACTUREAR_WEBHOOK_SECRET=whsec_test
+          body='{"id":"evt_1","event":"invoice.completed","invoice":{"id":"inv_1"}}'
+          now=$(date +%s)
+          signature="t=$now,v1=$(printf %s "$now.$body" | openssl dgst -sha256 -hmac $FACTUREAR_WEBHOOK_SECRET | sed 's/.* //')"
+          cgi() { printf %s "$body" | CONTENT_LENGTH=${#body} HTTP_FACTUREAR_SIGNATURE=$1 build/Webhook.exe; }
+          cgi "$signature" | grep 'Status: 200'
+          cgi t=1,v1=00 | grep 'Status: 400'

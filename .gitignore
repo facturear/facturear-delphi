@@ -1,0 +1,14 @@
+*.dcu
+*.exe
+*.o
+*.ppu
+*.res
+*.identcache
+*.local
+*.dproj
+__history/
+__recovery/
+lib/
+backup/
+build/
+.env
